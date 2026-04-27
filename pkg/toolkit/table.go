@@ -22,7 +22,9 @@ type Reference struct {
 	Name   string
 	// ReferencedKeys - list of foreign keys of current table
 	ReferencedKeys []string
-	IsNullable     bool
+	// ForeignKeys - list of referenced columns on the parent/foreign table
+	ForeignKeys []string
+	IsNullable  bool
 }
 
 type Table struct {

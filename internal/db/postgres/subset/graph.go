@@ -25,16 +25,25 @@ var (
 	foreignKeyColumnsQuery = `
 		SELECT n.nspname                as             fk_table_schema,
 			   fk_ref_table.relname     as             fk_table_name,
-			   array_agg(curr_table_attrs.attname ORDER BY array_position(curr_table_con.conkey, curr_table_attrs.attnum))     curr_table_columns,
-			   bool_or(NOT attnotnull)  as 		       is_nullable
+			   curr_cols.col_names      as             curr_table_columns,
+			   ref_cols.col_names       as             ref_table_columns,
+			   curr_cols.is_nullable    as             is_nullable
 		FROM pg_catalog.pg_constraint curr_table_con
 				 join pg_catalog.pg_class fk_ref_table on curr_table_con.confrelid = fk_ref_table.oid
 				 join pg_catalog.pg_namespace n on fk_ref_table.relnamespace = n.oid
-				 join pg_catalog.pg_attribute curr_table_attrs on curr_table_attrs.attrelid = curr_table_con.conrelid AND
-																  curr_table_attrs.attnum = ANY (curr_table_con.conkey)
+				 join lateral (
+					SELECT array_agg(a.attname ORDER BY array_position(curr_table_con.conkey, a.attnum)) as col_names,
+						   bool_or(NOT a.attnotnull) as is_nullable
+					FROM pg_catalog.pg_attribute a
+					WHERE a.attrelid = curr_table_con.conrelid AND a.attnum = ANY(curr_table_con.conkey)
+				 ) curr_cols on true
+				 join lateral (
+					SELECT array_agg(a.attname ORDER BY array_position(curr_table_con.confkey, a.attnum)) as col_names
+					FROM pg_catalog.pg_attribute a
+					WHERE a.attrelid = curr_table_con.confrelid AND a.attnum = ANY(curr_table_con.confkey)
+				 ) ref_cols on true
 		WHERE curr_table_con.conrelid = $1
-		  AND curr_table_con.contype = 'f'
-		GROUP BY fk_table_schema, fk_table_name, curr_table_con.oid;
+		  AND curr_table_con.contype = 'f';
 	`
 )
 
@@ -98,7 +107,7 @@ func NewGraph(
 				referenceTableIdx,
 				ref.IsNullable,
 				NewTableLink(idx, table, NewKeysByColumn(ref.ReferencedKeys), nil),
-				NewTableLink(referenceTableIdx, tables[referenceTableIdx], NewKeysByColumn(tables[referenceTableIdx].PrimaryKey), nil),
+				NewTableLink(referenceTableIdx, tables[referenceTableIdx], NewKeysByColumn(ref.ForeignKeys), nil),
 			)
 			graph[idx] = append(
 				graph[idx],
@@ -109,7 +118,7 @@ func NewGraph(
 				edgeIdSequence,
 				idx,
 				ref.IsNullable,
-				NewTableLink(referenceTableIdx, tables[referenceTableIdx], NewKeysByColumn(tables[referenceTableIdx].PrimaryKey), nil),
+				NewTableLink(referenceTableIdx, tables[referenceTableIdx], NewKeysByColumn(ref.ForeignKeys), nil),
 				NewTableLink(idx, table, NewKeysByColumn(ref.ReferencedKeys), nil),
 			)
 
@@ -547,7 +556,12 @@ func (g *Graph) generateQueryForTables(path *Path, scopeEdge *ScopeEdge) string 
 	whereConds := slices.Clone(rootTable.SubsetConds)
 	selectClause := fmt.Sprintf(`SELECT "%s"."%s".*`, rootTable.Schema, rootTable.Name)
 	if scopeEdge != nil {
-		selectClause = generateSelectByPrimaryKey(rootTable, rootTable.PrimaryKey)
+		// Use the edge's target keys (which may differ from PK for composite FK references)
+		toKeys := make([]string, 0, len(scopeEdge.originalCondensedEdge.originalEdge.to.keys))
+		for _, k := range scopeEdge.originalCondensedEdge.originalEdge.to.keys {
+			toKeys = append(toKeys, k.Name)
+		}
+		selectClause = generateSelectByPrimaryKey(rootTable, toKeys)
 	}
 	fromClause := fmt.Sprintf(`FROM "%s"."%s" `, rootTable.Schema, rootTable.Name)
 
@@ -660,7 +674,7 @@ func getReferences(ctx context.Context, tx pgx.Tx, tableOid toolkit.Oid) ([]*too
 	defer rows.Close()
 	for rows.Next() {
 		ref := &toolkit.Reference{}
-		if err = rows.Scan(&ref.Schema, &ref.Name, &ref.ReferencedKeys, &ref.IsNullable); err != nil {
+		if err = rows.Scan(&ref.Schema, &ref.Name, &ref.ReferencedKeys, &ref.ForeignKeys, &ref.IsNullable); err != nil {
 			return nil, fmt.Errorf("error scanning ForeignKeyColumnsQuery: %w", err)
 		}
 		refs = append(refs, ref)
